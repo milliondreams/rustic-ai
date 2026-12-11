@@ -9404,7 +9404,7 @@ url = "ray"
 
 [[package]]
 name = "rusticai-redis"
-version = "1.5.1"
+version = "1.5.2"
 description = "Redis package for Rustic AI"
 optional = false
 python-versions = ">=3.13,<3.14"
