@@ -27,7 +27,6 @@ Untracked formats are handled as they always were.
 """
 
 from dataclasses import dataclass
-import threading
 import time
 from typing import Dict, List, Optional
 
@@ -56,6 +55,7 @@ from rustic_ai.core.state.models import (
     StateUpdateResponse,
 )
 from rustic_ai.core.utils import JsonDict
+from rustic_ai.core.utils.due_timer import DueTimer
 from rustic_ai.core.utils.gemstone_id import GemstoneID
 
 # How long the record of a decided request is kept.
@@ -389,10 +389,7 @@ class GatewayAgent(BoundaryAgent[GatewayAgentProps]):
         self._decided: Dict[str, JsonDict] = {}
         self._before_load: List[Message] = []
         self._unknown: List[_HeldMessage] = []
-        self._timer: Optional[threading.Timer] = None
-        self._timer_due: Optional[float] = None
-        self._timer_lock = threading.Lock()
-        self._stopped = False
+        self._timer = DueTimer(self._post_tick)
         self._tracking_ready = True
 
     def _context_for(self, message: Message) -> BoundaryContext:
@@ -599,51 +596,25 @@ class GatewayAgent(BoundaryAgent[GatewayAgentProps]):
         times += [item.held_at + self.unknown_saga_grace_seconds for item in self._unknown]
         return min(times) if times else None
 
+    @property
+    def _stopped(self) -> bool:
+        return self._timer.stopped
+
     def _arm_timer(self) -> None:
         """Keep one timer, due at the earliest deadline, record expiry or retry. When it fires it posts a tick
         to the gateway's self inbox, so the work is done on the gateway's own message handling."""
         self._ensure_tracking()
-        due = self._next_due()
-        with self._timer_lock:
-            if self._stopped:
-                return
-            current = self._timer
-            if due is None:
-                self._timer = None
-                self._timer_due = None
-                if current is not None:
-                    current.cancel()
-                return
-            if current is not None and self._timer_due is not None and self._timer_due <= due:
-                return
+        self._timer.set(self._next_due())
 
-            def fire() -> None:
-                with self._timer_lock:
-                    if self._stopped or self._timer is not timer:
-                        return
-                    self._timer = None
-                    self._timer_due = None
-                try:
-                    self._send_to_self(GatewayTick())
-                except Exception:
-                    self.logger.exception(f"Gateway [{self.name}] could not post its tick")
-
-            timer = threading.Timer(max(0.0, due - time.time()) + 0.01, fire)
-            timer.daemon = True
-            self._timer = timer
-            self._timer_due = due
-        if current is not None:
-            current.cancel()
-        timer.start()
+    def _post_tick(self) -> None:
+        try:
+            self._send_to_self(GatewayTick())
+        except Exception:
+            self.logger.exception(f"Gateway [{self.name}] could not post its tick")
 
     def on_shutdown(self) -> None:
         self._ensure_tracking()
-        with self._timer_lock:
-            self._stopped = True
-            timer = self._timer
-            self._timer = None
-        if timer is not None:
-            timer.cancel()
+        self._timer.stop()
         super().on_shutdown()
 
     @agent.processor(
